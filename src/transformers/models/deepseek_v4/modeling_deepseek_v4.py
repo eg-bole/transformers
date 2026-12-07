@@ -171,9 +171,9 @@ class DeepseekV4IndexerScorer(nn.Module):
 
     def forward(self, q: torch.Tensor, compressed_kv: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         scores = torch.matmul(q.float(), compressed_kv.transpose(-1, -2).float().unsqueeze(1))  # [B, S, H, T]
-        scores = F.relu(scores) * self.softmax_scale
-        weights = self.weights_proj(hidden_states).float() * self.weights_scaling  # [B, S, H]
-        return (scores * weights.unsqueeze(-1)).sum(dim=2)  # [B, S, T]
+        scores = F.relu(scores, inplace=not scores.requires_grad)
+        weights = self.weights_proj(hidden_states).float() * (self.weights_scaling * self.softmax_scale)  # [B, S, H]
+        return torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)  # [B, S, T]
 
 
 def rotate_half(x):
@@ -295,6 +295,7 @@ def select_compression_indices(
     attention_mask: torch.Tensor,
     budget: int,
     group_size: int,
+    complete_groups: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Select causal groups, excluding incomplete groups.
@@ -311,15 +312,19 @@ def select_compression_indices(
 
     Unavailable selections are represented by -1.
     """
-    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
-    increments = counts.diff(dim=1)
-    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
-
-    # Only complete groups are visible
-    complete_groups = query_counts // group_size
+    if complete_groups is None:
+        counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+        increments = counts.diff(dim=1)
+        query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+        # Only complete groups are visible
+        complete_groups = query_counts // group_size
 
     candidates = torch.arange(scores.shape[-1], device=scores.device)
-    scores = scores.masked_fill(candidates >= complete_groups, float("-inf"))
+    invalid = candidates >= complete_groups
+    if scores.requires_grad:
+        scores = scores.masked_fill(invalid, float("-inf"))
+    else:
+        scores.masked_fill_(invalid, float("-inf"))
 
     return select_topk_indices(scores, budget)
 
@@ -383,6 +388,11 @@ class DeepseekV4Indexer(nn.Module):
     under the `"indexer"` stream, independently of the attention compressor.
     """
 
+    # Cap per-chunk FP32 score tensor at ~128 MiB (32M elements) and 1024 queries
+    # to avoid O(B * S * H * T) allocations while enabling static causal K-group pruning.
+    _SCORE_CHUNK_TARGET_ELEMENTS = 32 * 1024 * 1024
+    _SCORE_CHUNK_MAX_QUERIES = 1024
+
     def __init__(self, config: DeepseekV4Config, layer_idx: int):
         super().__init__()
         self.layer_idx = layer_idx
@@ -438,8 +448,44 @@ class DeepseekV4Indexer(nn.Module):
         q = self.q_b_proj(q_residual).view(batch, seq_length, self.num_heads, self.head_dim).transpose(1, 2)
         q = apply_rotary_pos_emb(q, cos, sin).transpose(1, 2)
 
-        scores = self.scorer(q, kv, hidden_states)
-        return select_compression_indices(scores, attention_mask, self.index_topk, group_size=self.compress_rate)
+        num_groups = kv.shape[1]
+        denom = max(1, batch * self.num_heads * max(1, num_groups))
+        chunk_size = min(
+            seq_length,
+            self._SCORE_CHUNK_MAX_QUERIES,
+            max(1, self._SCORE_CHUNK_TARGET_ELEMENTS // denom),
+        )
+        if 64 <= chunk_size < seq_length:
+            chunk_size = (chunk_size // 64) * 64
+
+        if chunk_size >= seq_length:
+            scores = self.scorer(q, kv, hidden_states)
+            return select_compression_indices(scores, attention_mask, self.index_topk, group_size=self.compress_rate)
+
+        counts = attention_mask[:, -(seq_length + 1) :, None]
+        increments = counts.diff(dim=1)
+        complete_groups = counts[:, 1:].masked_fill(increments == 0, 0) // self.compress_rate
+        past_length = (attention_mask.shape[-1] - 1) - seq_length
+
+        out_k = min(self.index_topk, num_groups)
+        selected_indices = torch.full((batch, seq_length, out_k), -1, device=q.device, dtype=torch.long)
+
+        for qs in range(0, seq_length, chunk_size):
+            qe = min(seq_length, qs + chunk_size)
+            max_groups = min(num_groups, max(0, (past_length + qe) // self.compress_rate))
+            if max_groups == 0:
+                continue
+            scores_chunk = self.scorer(q[:, qs:qe], kv[:, :max_groups], hidden_states[:, qs:qe])
+            chunk_indices = select_compression_indices(
+                scores_chunk,
+                attention_mask,
+                self.index_topk,
+                group_size=self.compress_rate,
+                complete_groups=complete_groups[:, qs:qe],
+            )
+            selected_indices[:, qs:qe, : chunk_indices.shape[-1]] = chunk_indices
+
+        return selected_indices
 
 
 class DeepseekV4Compressor(nn.Module):

@@ -342,6 +342,124 @@ class DeepseekV4ModelTest(CausalLMModelTest, unittest.TestCase):
             visible_groups = compressed.ne(0).sum(-1)
             torch.testing.assert_close(visible_groups, expected_groups.expand_as(visible_groups))
 
+    def test_indexer_chunked_matches_unchunked(self):
+        from transformers.cache_utils import DynamicCache, StaticCache
+        from transformers.masking_utils import build_selection_mask, create_compression_mask
+        from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Indexer
+
+        config = self.model_tester.get_config()
+        layer_idx = next(i for i, lt in enumerate(config.layer_types) if lt == "compressed_sparse_attention")
+        indexer = DeepseekV4Indexer(config, layer_idx=layer_idx).to(torch_device).eval()
+
+        def run_both(hs, qr, pos, mask, cache_ref=None, cache_opt=None):
+            orig_q = indexer._SCORE_CHUNK_MAX_QUERIES
+            orig_t = indexer._SCORE_CHUNK_TARGET_ELEMENTS
+            try:
+                indexer._SCORE_CHUNK_MAX_QUERIES = 10**9
+                indexer._SCORE_CHUNK_TARGET_ELEMENTS = 10**12
+                ref = indexer(hs, qr, pos, mask, cache=cache_ref)
+
+                indexer._SCORE_CHUNK_MAX_QUERIES = 12
+                indexer._SCORE_CHUNK_TARGET_ELEMENTS = 10**12
+                opt = indexer(hs, qr, pos, mask, cache=cache_opt)
+            finally:
+                indexer._SCORE_CHUNK_MAX_QUERIES = orig_q
+                indexer._SCORE_CHUNK_TARGET_ELEMENTS = orig_t
+            return ref, opt
+
+        with torch.no_grad():
+            bsz, seq_len = 2, 53
+            hs = torch.randn(bsz, seq_len, config.hidden_size, device=torch_device)
+            qr = torch.randn(bsz, seq_len, config.q_lora_rank, device=torch_device)
+            # 1. Unpadded and left-padded prefill crossing multiple chunks
+            for attn_2d in [
+                torch.ones(bsz, seq_len, device=torch_device, dtype=torch.long),
+                torch.cat(
+                    [
+                        torch.ones(1, seq_len, device=torch_device, dtype=torch.long),
+                        torch.cat(
+                            [
+                                torch.zeros(1, 11, device=torch_device, dtype=torch.long),
+                                torch.ones(1, seq_len - 11, device=torch_device, dtype=torch.long),
+                            ],
+                            dim=1,
+                        ),
+                    ],
+                    dim=0,
+                ),
+            ]:
+                pos = (attn_2d.cumsum(-1) - 1).clamp_min(0)
+                mask = create_compression_mask(
+                    config=config, inputs_embeds=hs, attention_mask=attn_2d, group_size=indexer.compress_rate
+                )
+                ref, opt = run_both(hs, qr, pos, mask)
+                self.assertEqual(opt.shape, ref.shape)
+                kv_groups = (seq_len + indexer.compress_rate - 1) // indexer.compress_rate
+                self.assertTrue(
+                    torch.equal(build_selection_mask(opt, kv_groups), build_selection_mask(ref, kv_groups))
+                )
+
+            # 2. DynamicCache prefill + chunked prefill + decode
+            c_ref, c_opt = DynamicCache(config=config), DynamicCache(config=config)
+            full_attn = None
+            for step_len in (29, 21, 1, 1, 1):
+                hs_s = torch.randn(bsz, step_len, config.hidden_size, device=torch_device)
+                qr_s = torch.randn(bsz, step_len, config.q_lora_rank, device=torch_device)
+                step_m = torch.ones(bsz, step_len, device=torch_device, dtype=torch.long)
+                full_attn = step_m if full_attn is None else torch.cat([full_attn, step_m], dim=1)
+                pos = (full_attn.cumsum(-1) - 1).clamp_min(0)[:, -step_len:]
+                m_ref = create_compression_mask(
+                    config=config,
+                    inputs_embeds=hs_s,
+                    attention_mask=full_attn,
+                    cache=c_ref,
+                    layer_idx=layer_idx,
+                    group_size=indexer.compress_rate,
+                )
+                m_opt = create_compression_mask(
+                    config=config,
+                    inputs_embeds=hs_s,
+                    attention_mask=full_attn,
+                    cache=c_opt,
+                    layer_idx=layer_idx,
+                    group_size=indexer.compress_rate,
+                )
+                self.assertTrue(torch.equal(m_ref, m_opt))
+                ref, opt = run_both(hs_s, qr_s, pos, m_ref, cache_ref=c_ref, cache_opt=c_opt)
+                self.assertEqual(opt.shape, ref.shape)
+                self.assertTrue(torch.equal(opt.sort(-1).values, ref.sort(-1).values))
+
+            # 3. StaticCache (negative prefix mask)
+            s_ref = StaticCache(config=config, max_cache_len=64)
+            s_opt = StaticCache(config=config, max_cache_len=64)
+            full_attn = None
+            for step_len in (37, 1, 1):
+                hs_s = torch.randn(bsz, step_len, config.hidden_size, device=torch_device)
+                qr_s = torch.randn(bsz, step_len, config.q_lora_rank, device=torch_device)
+                step_m = torch.ones(bsz, step_len, device=torch_device, dtype=torch.long)
+                full_attn = step_m if full_attn is None else torch.cat([full_attn, step_m], dim=1)
+                pos = (full_attn.cumsum(-1) - 1).clamp_min(0)[:, -step_len:]
+                m_ref = create_compression_mask(
+                    config=config,
+                    inputs_embeds=hs_s,
+                    attention_mask=full_attn,
+                    cache=s_ref,
+                    layer_idx=layer_idx,
+                    group_size=indexer.compress_rate,
+                )
+                m_opt = create_compression_mask(
+                    config=config,
+                    inputs_embeds=hs_s,
+                    attention_mask=full_attn,
+                    cache=s_opt,
+                    layer_idx=layer_idx,
+                    group_size=indexer.compress_rate,
+                )
+                self.assertTrue(torch.equal(m_ref, m_opt))
+                ref, opt = run_both(hs_s, qr_s, pos, m_ref, cache_ref=s_ref, cache_opt=s_opt)
+                self.assertEqual(opt.shape, ref.shape)
+                self.assertTrue(torch.equal(opt.sort(-1).values, ref.sort(-1).values))
+
 
 @require_torch
 @require_torch_accelerator
